@@ -512,6 +512,80 @@ def test_empty_removes_source_version(hourly):
     assert hourly.query("SELECT * FROM raw.source_versions") == []
 
 
+def test_download_accepts_allowed_https_url(tmp_path):
+    module = importlib.import_module("hourly_transport")
+    target = tmp_path / "download.csv"
+    body = b"CSV bytes"
+
+    def handle(request):
+        assert request.url == httpx.URL("https://data.ibb.gov.tr/download.csv")
+        return httpx.Response(200, content=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        result = module.download(
+            client, {"url": "https://data.ibb.gov.tr/download.csv"}, target
+        )
+
+    assert result == (len(body), hashlib.sha256(body).hexdigest())
+    assert target.read_bytes() == body
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://data.ibb.gov.tr/download.csv", "https://other.test/download.csv"],
+    ids=["http", "unlisted-host"],
+)
+def test_download_rejects_disallowed_resource_url(tmp_path, url):
+    module = importlib.import_module("hourly_transport")
+    target = tmp_path / "download.csv"
+    requests = []
+
+    def handle(request):
+        requests.append(request.url)
+        return httpx.Response(200, content=b"CSV bytes")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handle)) as client,
+        pytest.raises(ValueError, match="HTTPS.*allowed host"),
+    ):
+        module.download(client, {"url": url}, target)
+
+    assert requests == []
+    assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["https://other.test/download.csv", "http://data.ibb.gov.tr/download.csv"],
+    ids=["unlisted-host", "http"],
+)
+def test_download_rejects_disallowed_redirect(tmp_path, location):
+    module = importlib.import_module("hourly_transport")
+    target = tmp_path / "download.csv"
+    source = "https://data.ibb.gov.tr/start.csv"
+    allowed_redirect = "https://data.ibb.gov.tr/next.csv"
+    requests = []
+
+    def handle(request):
+        requests.append(str(request.url))
+        if request.url == httpx.URL(source):
+            return httpx.Response(302, headers={"Location": "/next.csv"})
+        if request.url == httpx.URL(allowed_redirect):
+            return httpx.Response(302, headers={"Location": location})
+        return httpx.Response(200, content=b"CSV bytes")
+
+    with (
+        httpx.Client(
+            transport=httpx.MockTransport(handle), follow_redirects=True
+        ) as client,
+        pytest.raises(ValueError, match="HTTPS.*allowed host"),
+    ):
+        module.download(client, {"url": source}, target)
+
+    assert requests == [source, allowed_redirect]
+    assert not target.exists()
+
+
 def test_download_retry_hash_starts_fresh(tmp_path, monkeypatch):
     module = importlib.import_module("hourly_transport")
     monkeypatch.setattr(module.time, "sleep", lambda _: None)
@@ -532,7 +606,7 @@ def test_download_retry_hash_starts_fresh(tmp_path, monkeypatch):
 
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         result = module.download(
-            client, {"url": "https://example.test/csv"}, tmp_path / "retry.csv"
+            client, {"url": "https://data.ibb.gov.tr/csv"}, tmp_path / "retry.csv"
         )
     assert result == (len(body), hashlib.sha256(body).hexdigest())
     assert (tmp_path / "retry.csv").read_bytes() == body

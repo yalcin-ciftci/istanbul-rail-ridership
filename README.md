@@ -214,7 +214,10 @@ $prompt | codex exec --sandbox read-only `
 
 Copy [examples/agy/mcp_config.json](examples/agy/mcp_config.json) to `.agents/mcp_config.json` in your project (merge `mcpServers` if it already exists), replace the path placeholders, and run agy from that project directory. The example uses `command`, `args` and `env` without a `type` field. In the user test, `agy --settings` rejected `mcpServers` as an unknown setting; use the project configuration file instead.
 
-Headless calls need tool permissions granted in advance. The working test used `--dangerously-skip-permissions`, which bypasses permission prompts; the following prompt also asks the agent to limit its actions to MCP queries and reading tool output:
+Headless calls need tool permissions granted in advance.
+
+**Warning:** `--dangerously-skip-permissions` disables all permission prompts. Only the prompt text limits the agent's actions.
+Run this example only from a separate, empty working directory with no sensitive files. If possible, try it interactively with permission prompts enabled first.
 
 ```powershell
 $agyPrompt = "$prompt`nUse only ulasim MCP tools and read_file for MCP output files. Do not run shell commands or write or edit files."

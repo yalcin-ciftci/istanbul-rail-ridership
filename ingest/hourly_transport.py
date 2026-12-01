@@ -6,6 +6,8 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,6 +22,7 @@ from rail_station_daily import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 API_ROOT = "https://data.ibb.gov.tr/api/3/action/"
+ALLOWED_DOWNLOAD_HOSTS = frozenset({httpx.URL(API_ROOT).host})
 PACKAGE = "hourly-public-transport-data-set"
 COLUMNS = (
     "transition_date",
@@ -77,12 +80,45 @@ def retryable(exc: httpx.HTTPError) -> bool:
     )
 
 
+@contextmanager
+def stream_allowed_get(
+    client: httpx.Client, url: str, *, params: dict[str, str] | None = None
+) -> Iterator[httpx.Response]:
+    try:
+        request = client.build_request("GET", url, params=params)
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"Invalid transport data URL: {exc}") from exc
+
+    for redirect_count in range(client.max_redirects + 1):
+        if (
+            request.url.scheme != "https"
+            or request.url.host not in ALLOWED_DOWNLOAD_HOSTS
+        ):
+            raise ValueError(
+                "Transport data URL must use HTTPS and an allowed host "
+                f"(scheme={request.url.scheme!r}, host={request.url.host!r})"
+            )
+        auth = httpx.USE_CLIENT_DEFAULT if redirect_count == 0 else None
+        with closing(
+            client.send(request, stream=True, follow_redirects=False, auth=auth)
+        ) as response:
+            if response.next_request is None:
+                yield response
+                return
+            request = response.next_request
+
+    raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+
+
 def package_resources(client: httpx.Client) -> list[dict]:
     for attempt in range(3):
         try:
-            response = client.get(API_ROOT + "package_show", params={"id": PACKAGE})
-            response.raise_for_status()
-            payload = response.json()
+            with stream_allowed_get(
+                client, API_ROOT + "package_show", params={"id": PACKAGE}
+            ) as response:
+                response.raise_for_status()
+                response.read()
+                payload = response.json()
             if payload.get("success") is not True:
                 raise ValueError("package_show success is not true")
             return payload["result"]["resources"]
@@ -100,7 +136,7 @@ def download(client: httpx.Client, resource: dict, target: Path) -> tuple[int, s
             try:
                 downloaded = 0
                 digest = hashlib.sha256()
-                with client.stream("GET", resource["url"]) as response:
+                with stream_allowed_get(client, resource["url"]) as response:
                     response.raise_for_status()
                     with part.open("wb") as stream:
                         for chunk in response.iter_bytes(chunk_size=1024 * 1024):
@@ -360,7 +396,7 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
     try:
-        with httpx.Client(timeout=60, follow_redirects=True) as client:
+        with httpx.Client(timeout=60) as client:
             resources = {
                 resource_month(item): item for item in package_resources(client)
             }
