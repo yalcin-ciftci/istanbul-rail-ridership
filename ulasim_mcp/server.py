@@ -9,14 +9,15 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal
 from difflib import SequenceMatcher
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
 import duckdb
-from mcp.server.mcpserver import MCPServer
 
 SORGU_BELLEK_SINIRI = "2GiB"
 YANIT_BOYUTU_IPUCU = "Sonuç karakter bütçesini aştı; sütunları azaltın, toplulaştırın ya da filtreyi daraltın."
@@ -26,6 +27,7 @@ KAYNAK_IPUCU = "Tarih aralığını daraltın ya da önce toplulaştırın."
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ulasim_mcp import metrics
 from ulasim_mcp.metrics import load_contract
 
 
@@ -61,12 +63,48 @@ def database_path() -> Path:
     )
 
 
+type StationIndex = list[tuple[set[str], dict[str, Any]]]
+
+
+class _Snapshot:
+    groups: StationIndex | None = None
+    schema: dict[str, Any] | None = None
+    version: dict[str, Any] | None
+
+    def data_version(self, con: duckdb.DuckDBPyConnection) -> dict[str, Any] | None:
+        # None is a valid result for older publications.
+        if not hasattr(self, "version"):
+            self.version = _data_version(con)
+        return self.version
+
+
+def _file_key(path: Path) -> tuple:
+    stat = path.stat()
+    return (
+        str(path.absolute()),
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_mtime_ns,
+        stat.st_size,
+    )
+
+
+@lru_cache(maxsize=1)
+def _snapshot(db_key: tuple, contract_key: tuple) -> _Snapshot:
+    return _Snapshot()
+
+
 def _with_connection(
-    action: Callable[[duckdb.DuckDBPyConnection], dict[str, Any]],
+    action: Callable[[duckdb.DuckDBPyConnection, _Snapshot], dict[str, Any]],
 ) -> dict[str, Any]:
     try:
+        path = database_path()
+        try:
+            db_key = _file_key(path)
+        except OSError:
+            db_key = None
         con = duckdb.connect(
-            str(database_path()),
+            str(path),
             read_only=True,
             config={
                 "enable_external_access": False,
@@ -84,26 +122,35 @@ def _with_connection(
         )
     try:
         with con:
-            outside_marts = con.execute(
+            schemas = con.execute(
                 """
-                SELECT table_name AS name FROM duckdb_tables()
+                SELECT schema_name FROM duckdb_tables()
                 WHERE database_name = current_database()
                   AND schema_name <> ? AND NOT internal
                 UNION ALL
-                SELECT view_name AS name FROM duckdb_views()
+                SELECT schema_name FROM duckdb_views()
                 WHERE database_name = current_database()
-                  AND schema_name <> ? AND NOT internal
-                LIMIT 1
+                  AND NOT internal
                 """,
-                ["marts", "marts"],
-            ).fetchone()
-            if outside_marts is not None:
+                ["marts"],
+            ).fetchall()
+            if any(schema != "marts" for (schema,) in schemas):
                 return _error(
                     "Bu veritabanı yalnız marts şemasını içermelidir. "
                     "Analiz kopyasını üretin: uv run python tools/publish_analysis_db.py",
                     "sozlesme",
                 )
-            return action(con)
+            # Views may be volatile. Only reuse data from stable, materialized copies.
+            snapshot = _Snapshot()
+            try:
+                if not schemas and db_key is not None and db_key == _file_key(path):
+                    contract = metrics.CONTRACT_PATH
+                    snapshot = _snapshot(
+                        db_key, (_file_key(contract), contract.read_bytes())
+                    )
+            except OSError:
+                pass
+            return action(con, snapshot)
     except (duckdb.Error, ValueError) as exc:
         return _exception_error(exc)
 
@@ -162,7 +209,12 @@ def _data_version(con: duckdb.DuckDBPyConnection) -> dict[str, Any] | None:
     }
 
 
-def _schema(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+def _schema(
+    con: duckdb.DuckDBPyConnection, snapshot: _Snapshot | None = None
+) -> dict[str, Any]:
+    snapshot = snapshot or _Snapshot()
+    if snapshot.schema is not None:
+        return deepcopy(snapshot.schema)
     try:
         contract = load_contract()
     except ValueError as exc:
@@ -200,11 +252,11 @@ def _schema(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
             "SELECT min(ride_date), max(ride_date) FROM marts.fct_station_daily"
         ).fetchone()
         scope = {"min": _json_value(first), "max": _json_value(last)}
-    version = _data_version(con)
+    version = snapshot.data_version(con)
     warnings = [rule["text_tr"] for rule in contract["rule"]]
     if version is None:
         warnings.append("Veri sürümü tablosu yok; analiz kopyasını yeniden üretin.")
-    return {
+    snapshot.schema = {
         "tablolar": list(by_table.values()),
         "kapsam": scope,
         "uyarilar": warnings,
@@ -222,6 +274,7 @@ def _schema(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
             ],
         },
     }
+    return deepcopy(snapshot.schema)
 
 
 def sema() -> dict[str, Any]:
@@ -233,7 +286,9 @@ def sorgu(sql: str, satir_siniri: int = 200) -> dict[str, Any]:
     """Veri analizi için tek bir SELECT çalıştırın; sınırlı satır ve kesilme bilgisini alın."""
     started = time.perf_counter()
 
-    def execute(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+    def execute(
+        con: duckdb.DuckDBPyConnection, snapshot: _Snapshot | None = None
+    ) -> dict[str, Any]:
         statements = con.extract_statements(sql)
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             return _error("Sorgu tek bir SELECT ifadesi içermelidir.", "girdi")
@@ -291,29 +346,21 @@ def sorgu(sql: str, satir_siniri: int = 200) -> dict[str, Any]:
             result_rows
             and len(json.dumps(result_rows, ensure_ascii=False)) > character_limit
         ):
-            if (
-                result_rows
-                and len(json.dumps(result_rows[:1], ensure_ascii=False))
-                > character_limit
-            ):
+            # Two characters for the outer brackets, then ", " between rows.
+            used = 0
+            for count, row in enumerate(result_rows):
+                used += len(json.dumps(row, ensure_ascii=False)) + 2
+                if used > character_limit:
+                    break
+            if count == 0:
                 return _error(
                     "İlk satır yanıt karakter bütçesini aşıyor.",
                     "yanit_boyutu",
                     YANIT_BOYUTU_IPUCU,
                 )
-            low, high = 0, len(result_rows)
-            while low < high:
-                middle = (low + high + 1) // 2
-                if (
-                    len(json.dumps(result_rows[:middle], ensure_ascii=False))
-                    <= character_limit
-                ):
-                    low = middle
-                else:
-                    high = middle - 1
-            result_rows = result_rows[:low]
+            result_rows = result_rows[:count]
             reason = "karakter_siniri"
-        version = _data_version(con)
+        version = (snapshot or _Snapshot()).data_version(con)
         result = {
             "veri_surumu": version["kimlik"] if version is not None else None,
             "kolonlar": columns,
@@ -344,17 +391,21 @@ def _match_key(name: str) -> str:
     return " ".join(folded.split())
 
 
-def _score(query: str, name: str | None) -> float:
-    if not name:
-        return 0.0
-    key = _match_key(name)
+_MIN_SCORE = 0.6
+
+
+def _score(query: str, key: str) -> float:
     if query == key:
         return 1.0
     if key.startswith(query):
         return 0.9
     if query in key:
         return 0.8
-    return SequenceMatcher(None, query, key).ratio()
+    matcher = SequenceMatcher(None, query, key)
+    # Both bounds include equality. Only the exact ratio determines a match.
+    if matcher.real_quick_ratio() < _MIN_SCORE or matcher.quick_ratio() < _MIN_SCORE:
+        return 0.0
+    return matcher.ratio()
 
 
 def _stations(con: duckdb.DuckDBPyConnection) -> list[tuple]:
@@ -383,9 +434,7 @@ def _stations(con: duckdb.DuckDBPyConnection) -> list[tuple]:
     ).fetchall()
 
 
-def _find_stations(
-    con: duckdb.DuckDBPyConnection, key: str, limit: int
-) -> dict[str, Any]:
+def _station_groups(con: duckdb.DuckDBPyConnection) -> StationIndex:
     lines_by_code: dict[str, set[str]] = {}
     for code, line in con.execute(
         """
@@ -409,7 +458,6 @@ def _find_stations(
                 "son_tarih": None,
             },
         )
-        entry["skor"] = max(entry["skor"], _score(key, name), _score(key, group))
         if code is not None:
             entry["istasyon_kodlari"].add(code)
         if name is not None:
@@ -425,14 +473,27 @@ def _find_stations(
             entry["son_tarih"] is None or last > entry["son_tarih"]
         ):
             entry["son_tarih"] = last
-    matches = sorted(
-        (entry for entry in groups.values() if entry["skor"] >= 0.6),
-        key=lambda entry: (-entry["skor"], entry["station_group"] or ""),
-    )[:limit]
-    for entry in matches:
+    index = []
+    for group, entry in groups.items():
+        keys = {_match_key(name) for name in (*entry["adlar"], group) if name}
         for field in ("istasyon_kodlari", "adlar", "hatlar", "ilceler"):
             entry[field] = sorted(entry[field])
-    return {"sonuclar": _json_value(matches)}
+        index.append((keys, entry))
+    return index
+
+
+def _find_stations(
+    con: duckdb.DuckDBPyConnection, snapshot: _Snapshot, key: str, limit: int
+) -> dict[str, Any]:
+    if snapshot.groups is None:
+        snapshot.groups = _station_groups(con)
+    matches = []
+    for keys, entry in snapshot.groups:
+        score = max((_score(key, name) for name in keys), default=0.0)
+        if score >= _MIN_SCORE:
+            matches.append({**entry, "skor": score})
+    matches.sort(key=lambda entry: (-entry["skor"], entry["station_group"] or ""))
+    return {"sonuclar": _json_value(matches[:limit])}
 
 
 def istasyon_bul(ad: str, en_fazla: int = 10) -> dict[str, Any]:
@@ -441,17 +502,30 @@ def istasyon_bul(ad: str, en_fazla: int = 10) -> dict[str, Any]:
     if not key:
         return _error("İstasyon adı boş olamaz.", "girdi")
     limit = max(1, min(50, en_fazla))
-    return _with_connection(lambda con: _find_stations(con, key, limit))
+    return _with_connection(
+        lambda con, snapshot: _find_stations(con, snapshot, key, limit)
+    )
 
 
-server = MCPServer("ulasim")
-for function in (sema, sorgu, istasyon_bul):
-    server.tool()(function)
+@cache
+def _server() -> Any:
+    from mcp.server.mcpserver import MCPServer
+
+    instance = MCPServer("ulasim")
+    for function in (sema, sorgu, istasyon_bul):
+        instance.tool()(function)
+    return instance
+
+
+def __getattr__(name: str) -> Any:
+    if name == "server":
+        return _server()
+    raise AttributeError(name)
 
 
 if __name__ == "__main__":
     try:
-        server.run()
+        _server().run()
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"MCP sunucusu başlatılamadı: {exc}", file=sys.stderr)
         sys.exit(1)
